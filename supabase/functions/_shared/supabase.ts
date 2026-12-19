@@ -4,8 +4,11 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
  * Service-role client for DB writes / admin auth. Mirror of the Node backend:
  * the service key bypasses RLS and powers every purchase, refund and admin op.
  */
-let _supabase: ReturnType<typeof createClient> | null = null;
-export function getSupabase() {
+// NOTE: typed as `any` on purpose — the generated Database types are not wired
+// into this project, so the generic createClient() infers `never` for every
+// table and `deno check` rejects valid queries. Runtime behaviour is unchanged.
+let _supabase: any = null;
+export function getSupabase(): any {
   if (!_supabase) {
     const url = Deno.env.get("SUPABASE_URL")!;
     const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -23,8 +26,8 @@ export function getSupabase() {
  * Function isolates are short-lived so the risk is lower, but keep the split
  * for exact parity.
  */
-let _supabaseAuth: ReturnType<typeof createClient> | null = null;
-export function getSupabaseAuth() {
+let _supabaseAuth: any = null;
+export function getSupabaseAuth(): any {
   if (!_supabaseAuth) {
     const url = Deno.env.get("SUPABASE_URL")!;
     const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;

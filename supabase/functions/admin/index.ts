@@ -16,6 +16,7 @@ import { handleCors, json, routePath, queryParams } from "../_shared/cors.ts";
 import { getSupabase } from "../_shared/supabase.ts";
 import {
   requireAdmin,
+  logTx,
   AdminError,
 } from "../_shared/helpers.ts";
 import {
@@ -26,6 +27,13 @@ import {
 import { bigiClient } from "../_shared/providers/bigisub.ts";
 import * as alrahuz from "../_shared/providers/alrahuz.ts";
 import { reconcilePending, refundPendingTx } from "../_shared/reconcile.ts";
+import {
+  runCatalogSync,
+  claimCatalogSync,
+  finishCatalogSyncSuccess,
+  finishCatalogSyncError,
+  getCatalogSyncState,
+} from "../_shared/catalogSync.ts";
 
 const VALID_PROVIDERS = ["bigisub", "alrahuz"];
 const VALID_SERVICES = ["airtime", "data", "cable", "electricity", "epin", "recharge_pin"];
@@ -102,6 +110,10 @@ serve(async (req: Request) => {
         return await plansBigisub(req);
       case "GET /plans/alrahuz":
         return await plansAlrahuz(req);
+      case "GET /plans/sync-status":
+        return await plansSyncStatus();
+      case "POST /plans/sync":
+        return await plansSyncNow(admin);
       default:
         return json({ success: false, message: "Not found" }, 404);
     }
@@ -634,7 +646,16 @@ async function reconcile(body: any) {
     const r = await reconcilePending(tx);
 
     if (r.verdict === "delivered") {
-      await getSupabase().from("transactions").update({ status: "successful" }).eq("id", tx.id);
+      const { data: updated } = await getSupabase()
+        .from("transactions")
+        .update({ status: "successful" })
+        .eq("id", tx.id)
+        .eq("status", "pending")
+        .select("id")
+        .maybeSingle();
+      if (!updated) {
+        return json({ success: false, action: "conflict", message: "Transaction was already reconciled by another process" }, 409);
+      }
       return json({ success: true, action: "marked_successful", message: "Provider confirmed delivery — charge kept", detail: r.orderId });
     }
 
@@ -642,6 +663,9 @@ async function reconcile(body: any) {
       const refund = await refundPendingTx(tx);
       if (refund.refunded) {
         return json({ success: true, action: "refunded", message: `Refunded ₦${Number(tx.amount).toLocaleString()} (delivery not confirmed)` });
+      }
+      if (refund.alreadyClaimed) {
+        return json({ success: false, action: "conflict", message: "Transaction was already reconciled by another process" }, 409);
       }
       return json({ success: false, action: "refund_failed", message: refund.error || "Refund failed" }, 500);
     }
@@ -678,30 +702,47 @@ async function refund(body: any, admin: any) {
       return json({ success: false, message: "Invalid transaction amount" }, 400);
     }
 
+    // Claim the row BEFORE moving money: a double-clicked refund (or one that
+    // races the auto-reconciler) must never credit the wallet twice.
+    const previousStatus = tx.status || "pending";
+    const { data: claimed, error: claimErr } = await getSupabase()
+      .from("transactions")
+      .update({ status: "refunded" })
+      .eq("id", transaction_id)
+      .neq("status", "refunded")
+      .select("id")
+      .maybeSingle();
+    if (claimErr) {
+      return json({ success: false, message: claimErr.message }, 500);
+    }
+    if (!claimed) return json({ success: false, message: "Transaction already refunded" }, 400);
+
     const { data: newBalance, error: creditErr } = await getSupabase().rpc("credit_wallet", {
       p_user_id: tx.user_id,
       p_amount: refundAmount,
       p_description: `Refund: ${reason.trim()} (by ${admin.email})`,
     });
     if (creditErr || newBalance === null || newBalance === undefined) {
+      // No money moved — roll the claim back so support can retry.
+      await getSupabase()
+        .from("transactions")
+        .update({ status: previousStatus })
+        .eq("id", transaction_id)
+        .eq("status", "refunded");
       return json({ success: false, message: creditErr?.message || "Failed to credit wallet" }, 500);
     }
 
-    await getSupabase().from("transactions").update({ status: "refunded" }).eq("id", transaction_id);
-
-    try {
-      await getSupabase().from("transactions").insert({
-        user_id: tx.user_id,
-        title: `Refund: ${tx.title}`,
-        service_type: "refund",
-        amount: refundAmount,
-        recipient: admin.email,
-        status: "successful",
-        reference: `REFUND-${Date.now()}`,
-      });
-    } catch (insErr: any) {
-      console.warn("⚠️ Refund audit insert failed:", insErr.message);
-    }
+    // Deterministic reference: logTx patches an existing row on retry instead
+    // of inserting a duplicate audit entry.
+    await logTx({
+      user_id: tx.user_id,
+      title: `Refund: ${tx.title}`,
+      service_type: "refund",
+      amount: refundAmount,
+      recipient: admin.email,
+      status: "successful",
+      reference: `REFUND-${transaction_id}`,
+    });
 
     console.log(`✅ Refund: user ${tx.user_id} +₦${refundAmount} for tx ${transaction_id} by ${admin.email}`);
     return json({ success: true, message: "Refund processed successfully", new_balance: newBalance });
@@ -717,10 +758,27 @@ async function updatePlanPrice(body: any, admin: any) {
 
     if (!plan_id) return json({ success: false, message: "plan_id is required" }, 400);
 
+    const { data: existing, error: existingErr } = await getSupabase()
+      .from("data_plans")
+      .select("id, alrahuz_plan_id")
+      .eq("id", plan_id)
+      .maybeSingle();
+    if (existingErr) throw existingErr;
+    if (!existing) return json({ success: false, message: "Plan not found" }, 404);
+    const isAlrahuzRow = Boolean(existing.alrahuz_plan_id);
+
     const updates: Record<string, unknown> = {};
-    if (retail_price !== undefined && retail_price !== null) updates.retail_price = Number(retail_price);
+    if (retail_price !== undefined && retail_price !== null) {
+      updates.retail_price = Number(retail_price);
+      // Alrahuz rows charge alrahuz_retail_price when set; keep the shared
+      // retail_price mirror in sync so admin edits take effect immediately.
+      if (isAlrahuzRow) updates.alrahuz_retail_price = Number(retail_price);
+    }
     if (alrahuz_retail_price !== undefined) {
       updates.alrahuz_retail_price = alrahuz_retail_price === null ? null : Number(alrahuz_retail_price);
+      if (isAlrahuzRow && updates.retail_price === undefined && alrahuz_retail_price !== null) {
+        updates.retail_price = Number(alrahuz_retail_price);
+      }
     }
     if (is_active !== undefined) updates.is_active = Boolean(is_active);
     if (Object.keys(updates).length === 0) {
@@ -792,21 +850,64 @@ async function plansAlrahuz(req: Request) {
     if (appNetId) query = query.eq("network_id", appNetId);
     const { data: plans, error } = await query;
     if (error) throw error;
-    const formatted = (plans || []).map((p: any) => ({
-      row_id: p.id,
-      volume: p.volume,
-      validity: p.validity,
-      network_id: p.network_id,
-      plan_type: p.plan_type,
-      alrahuz_plan_id: p.alrahuz_plan_id,
-      alrahuz_buy_price: p.alrahuz_buy_price,
-      retail_price: p.retail_price,
-      is_active: p.is_active,
-    }));
+    const formatted = (plans || []).map((p: any) => {
+      const effectiveRetail = Number(p.alrahuz_retail_price) > 0
+        ? Number(p.alrahuz_retail_price)
+        : Number(p.retail_price);
+      return {
+        row_id: p.id,
+        volume: p.volume,
+        validity: p.validity,
+        network_id: p.network_id,
+        plan_type: p.plan_type,
+        alrahuz_plan_id: p.alrahuz_plan_id,
+        alrahuz_buy_price: p.alrahuz_buy_price,
+        retail_price: effectiveRetail,
+        alrahuz_retail_price: p.alrahuz_retail_price,
+        is_active: p.is_active,
+      };
+    });
     return json({ success: true, provider: "alrahuz", data: formatted });
   } catch (err: any) {
     console.error("❌ Alrahuz plans fetch error:", err.message);
     return json({ success: false, message: err.message, data: [] }, 500);
+  }
+}
+
+async function plansSyncStatus() {
+  try {
+    const state = await getCatalogSyncState();
+    return json({ success: true, data: state });
+  } catch (err: any) {
+    console.error("❌ Plans sync status error:", err.message);
+    return json({ success: false, message: err.message }, 500);
+  }
+}
+
+async function plansSyncNow(admin: any) {
+  const started = Date.now();
+  let claimed = false;
+  try {
+    claimed = await claimCatalogSync(120);
+    if (!claimed) {
+      return json(
+        { success: false, code: "SYNC_RUNNING", message: "A catalog sync is already running. Please wait for it to finish." },
+        409,
+      );
+    }
+    const summary = await runCatalogSync();
+    await finishCatalogSyncSuccess(summary, started);
+    console.log(`✅ Catalog sync by admin ${admin?.email || admin?.id || "unknown"}: ${JSON.stringify(summary)}`);
+    return json({
+      success: true,
+      message: `Catalog synced: ${summary.activeFinal} active plans (Alrahuz ${summary.activeAlr}, Bigisub ${summary.activeBigi})`,
+      data: summary,
+    });
+  } catch (err: any) {
+    const message = String(err?.message || err);
+    console.error("❌ Admin catalog sync error:", message);
+    if (claimed) await finishCatalogSyncError(message, started);
+    return json({ success: false, message }, 500);
   }
 }
 
@@ -939,7 +1040,7 @@ async function paymentsVerify(body: any, admin: any) {
       return json({ success: false, verified: false, status: "unknown", message: squad.message });
     }
     if (!squad.successful) {
-      const st = ["failed", "reversed", "cancelled", "timeout"].includes(squad.status) ? "failed" : "pending";
+      const st = ["failed", "reversed", "cancelled", "timeout"].includes(squad.status || "") ? "failed" : "pending";
       return json({
         success: false,
         verified: false,

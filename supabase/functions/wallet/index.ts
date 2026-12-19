@@ -41,22 +41,24 @@ serve(async (req: Request) => {
 
 async function virtualAccount(req: Request, body: any) {
   const {
-    userId, customer_identifier,
     firstName, first_name,
     lastName, last_name,
     phone, phone_number, mobile_num,
     bvn, dob, gender, address, email,
   } = body;
 
-  const targetUserId = userId || customer_identifier;
-
-  let userEmail = String(email || "").toLowerCase().trim();
-  if (!userEmail) {
-    const user = await getUserFromReq(req);
-    if (user) userEmail = String(user.email || "").toLowerCase().trim();
+  // A caller may only provision their OWN virtual account. The body's
+  // `userId` / `customer_identifier` used to be trusted, which let any caller
+  // target another user's profile — ignore them and use the JWT subject.
+  const authUser = await getUserFromReq(req);
+  if (!authUser?.id) {
+    return json({ success: false, message: "Authentication required" }, 401);
   }
+  const targetUserId = authUser.id;
 
-  if (!targetUserId || !userEmail) {
+  const userEmail = String(authUser.email || email || "").toLowerCase().trim();
+
+  if (!userEmail) {
     return json({ success: false, message: "User ID and Email are required" }, 400);
   }
 

@@ -3038,13 +3038,28 @@ app.post("/api/v2/admin/plans/update-price", requireAdmin, async (req, res) => {
 
     if (!plan_id) return res.status(400).json({ success: false, message: "plan_id is required" });
 
+    const { data: existing, error: existingErr } = await supabase
+      .from("data_plans")
+      .select("id, alrahuz_plan_id")
+      .eq("id", plan_id)
+      .maybeSingle();
+    if (existingErr) throw existingErr;
+    if (!existing) return res.status(404).json({ success: false, message: "Plan not found" });
+    const isAlrahuzRow = Boolean(existing.alrahuz_plan_id);
+
     const updates = {};
     if (retail_price !== undefined && retail_price !== null) {
       updates.retail_price = Number(retail_price);
+      // Alrahuz rows charge alrahuz_retail_price when set; keep the shared
+      // retail_price mirror in sync so admin edits take effect immediately.
+      if (isAlrahuzRow) updates.alrahuz_retail_price = Number(retail_price);
     }
     // Per-provider selling price override for Alrahuz (null clears it)
     if (alrahuz_retail_price !== undefined) {
       updates.alrahuz_retail_price = alrahuz_retail_price === null ? null : Number(alrahuz_retail_price);
+      if (isAlrahuzRow && updates.retail_price === undefined && alrahuz_retail_price !== null) {
+        updates.retail_price = Number(alrahuz_retail_price);
+      }
     }
     if (is_active !== undefined) {
       updates.is_active = Boolean(is_active);
@@ -3120,17 +3135,23 @@ app.get("/api/v2/admin/plans/alrahuz", requireAdmin, async (req, res) => {
     if (appNetId) query = query.eq("network_id", appNetId);
     const { data: plans, error } = await query;
     if (error) throw error;
-    const formatted = (plans || []).map(p => ({
-      row_id: p.id,
-      volume: p.volume,
-      validity: p.validity,
-      network_id: p.network_id,
-      plan_type: p.plan_type,
-      alrahuz_plan_id: p.alrahuz_plan_id,
-      alrahuz_buy_price: p.alrahuz_buy_price,
-      retail_price: p.retail_price,
-      is_active: p.is_active,
-    }));
+    const formatted = (plans || []).map(p => {
+      const effectiveRetail = Number(p.alrahuz_retail_price) > 0
+        ? Number(p.alrahuz_retail_price)
+        : Number(p.retail_price);
+      return {
+        row_id: p.id,
+        volume: p.volume,
+        validity: p.validity,
+        network_id: p.network_id,
+        plan_type: p.plan_type,
+        alrahuz_plan_id: p.alrahuz_plan_id,
+        alrahuz_buy_price: p.alrahuz_buy_price,
+        retail_price: effectiveRetail,
+        alrahuz_retail_price: p.alrahuz_retail_price,
+        is_active: p.is_active,
+      };
+    });
     res.json({ success: true, provider: "alrahuz", data: formatted });
   } catch (err) {
     console.error("❌ Alrahuz plans fetch error:", err.message);

@@ -64,18 +64,23 @@ export function newTxRef(prefix: string): string {
   return `${prefix}-${Date.now()}-${hex}`;
 }
 
-/** Active provider for [service] from provider_routing (default bigisub). */
+/**
+ * Active provider for [service] from provider_routing (default bigisub when
+ * no routing row exists). A database/network error THROWS instead of silently
+ * falling back to bigisub — a transient failure must never route a purchase
+ * (and its plan ID / price) to the wrong provider.
+ */
 export async function getActiveProvider(service: string): Promise<"bigisub" | "alrahuz"> {
-  try {
-    const { data } = await getSupabase()
-      .from("provider_routing")
-      .select("provider")
-      .eq("service", service)
-      .maybeSingle();
-    return data?.provider === "alrahuz" ? "alrahuz" : "bigisub";
-  } catch {
-    return "bigisub";
+  const { data, error } = await getSupabase()
+    .from("provider_routing")
+    .select("provider")
+    .eq("service", service)
+    .maybeSingle();
+  if (error) {
+    console.error("❌ provider_routing lookup failed for " + service + ":", error.message);
+    throw new Error("Provider routing is temporarily unavailable. Please try again.");
   }
+  return data?.provider === "alrahuz" ? "alrahuz" : "bigisub";
 }
 
 export function effectiveRetailPrice(planRow: any, provider: string): number {
@@ -86,26 +91,55 @@ export function effectiveRetailPrice(planRow: any, provider: string): number {
   return Number(planRow.retail_price || 0);
 }
 
-/** Resolves a plan ref (uuid | bigisub id | alrahuz id) to the data_plans row. */
-export async function findPlanRow(planRef: string | number): Promise<any | null> {
+/**
+ * Resolves a plan ref (data_plans UUID | active-provider numeric id | legacy
+ * other-provider id) to the data_plans row.
+ *
+ * IMPORTANT: provider numeric IDs collide across providers (Alrahuz plan 219
+ * and Bigisub plan 219 are different bundles, sometimes on the same network).
+ * So when [provider] is known we ALWAYS resolve the active provider's own
+ * column first and only then try the other column. Prefer passing the
+ * `row_id` UUID from /vtu/data/plans — that is unambiguous.
+ */
+export async function findPlanRow(
+  planRef: string | number,
+  opts: { provider?: "bigisub" | "alrahuz"; network?: string | number | null } = {},
+): Promise<any | null> {
   const ref = String(planRef).trim();
+  if (!ref) return null;
   const supabase = getSupabase();
   if (UUID_RE.test(ref)) {
-    const { data } = await supabase.from("data_plans").select("*").eq("id", ref).maybeSingle();
+    const { data, error } = await supabase.from("data_plans").select("*").eq("id", ref).maybeSingle();
+    if (error) console.error("findPlanRow(uuid) error:", error.message);
     if (data) return data;
   }
-  const { data: byAlrahuz } = await supabase
-    .from("data_plans")
-    .select("*")
-    .eq("alrahuz_plan_id", ref)
-    .maybeSingle();
-  if (byAlrahuz) return byAlrahuz;
-  const { data: byBigi } = await supabase
-    .from("data_plans")
-    .select("*")
-    .eq("bigi_plan_id", ref)
-    .maybeSingle();
-  return byBigi || null;
+
+  const netRaw = opts.network === undefined || opts.network === null ? "" : String(opts.network).trim();
+  if (!/^\d+$/.test(ref)) return null;
+
+  const columns: Array<"alrahuz_plan_id" | "bigi_plan_id"> = opts.provider === "alrahuz"
+    ? ["alrahuz_plan_id", "bigi_plan_id"]
+    : opts.provider === "bigisub"
+    ? ["bigi_plan_id", "alrahuz_plan_id"]
+    : ["alrahuz_plan_id", "bigi_plan_id"];
+
+  // App-registry network id for the DB row (1=MTN, 2=AIRTEL, 3=GLO, 4=9MOBILE).
+  // getNetworkId maps into Bigisub's registry, so decode the app id directly.
+  const appNet = netRaw
+    ? ({ "1": 1, "2": 2, "3": 3, "4": 4, "mtn": 1, "airtel": 2, "glo": 3, "9mobile": 4, "eti": 4 } as Record<string, number>)[netRaw.toLowerCase()] ?? null
+    : null;
+
+  for (const col of columns) {
+    let q = supabase.from("data_plans").select("*").eq(col, ref);
+    if (appNet) q = q.eq("network_id", appNet);
+    const { data, error } = await q.maybeSingle();
+    if (error) {
+      console.error(`findPlanRow(${col}=${ref}) error:`, error.message);
+      continue;
+    }
+    if (data) return data;
+  }
+  return null;
 }
 
 export function planProviderId(planRow: any, provider: string): string | null {
@@ -115,6 +149,14 @@ export function planProviderId(planRow: any, provider: string): string | null {
   }
   const id = String(planRow.bigi_plan_id || "");
   return /^\d+$/.test(id) ? id : null;
+}
+
+export interface LogTxResult {
+  ok: boolean;
+  /** True when a row with the same (user_id, reference) already existed / raced in. */
+  duplicate?: boolean;
+  id?: string;
+  error?: string;
 }
 
 /** Idempotent write to the transactions ledger (mirrors server.js logTx). */
@@ -129,11 +171,11 @@ export async function logTx(args: {
   provider?: string | null;
   /** Data plan identifier (data_plans row) so admin/app can show which plan. */
   plan_id?: string | number | null;
-  /** Full provider response, persisted in the api_response JSONB column so the
+  /** Full provider response, persisted in the transactions.api_response JSONB column so the
    * app/web can re-render a detailed receipt (electricity token, cable plan,
    * units, raw response, etc.) from transaction history. */
   api_response?: unknown;
-}): Promise<void> {
+}): Promise<LogTxResult> {
   const { user_id, title, service_type, amount, recipient, status, reference, provider, plan_id, api_response } = args;
   const supabase = getSupabase();
   const ref = reference || null;
@@ -141,8 +183,8 @@ export async function logTx(args: {
   // The base row must NEVER reference columns that may not exist yet on the
   // live database (e.g. transactions.api_response / plan_id). If the insert
   // listed them, the whole row would be rejected and the purchase would
-  // silently never appear in the ledger â€” exactly what made "no transactions"
-  // happen. Optional fields are attached in SEPARATE best-effort updates.
+  // silently never appear in the ledger. Optional fields are attached in
+  // SEPARATE best-effort updates.
   const baseRow: Record<string, unknown> = {
     user_id,
     title: String(title || service_type || "Transaction"),
@@ -154,14 +196,14 @@ export async function logTx(args: {
     provider: provider || null,
   };
 
-  /** Best-effort update of a single optional column (ignores missing columns). */
+  /** Best-effort update of optional columns (ignores missing columns). */
   async function tryAttach(id: string | undefined, patch: Record<string, unknown>): Promise<void> {
     if (!id || Object.keys(patch).length === 0) return;
     try {
-      await supabase.from("transactions").update(patch).eq("id", id);
+      const { error } = await supabase.from("transactions").update(patch).eq("id", id);
+      if (error) console.warn("⚠️ transactions optional field not persisted:", error.message);
     } catch (e: any) {
-      // Column not present yet (or other transient error) â€” never block the ledger write.
-      console.warn("âš ï¸ transactions optional field not persisted:", e.message);
+      console.warn("⚠️ transactions optional field update failed:", e?.message || e);
     }
   }
 
@@ -173,26 +215,39 @@ export async function logTx(args: {
     }
   }
 
-  async function patchStatus(id: string): Promise<void> {
+  async function patchStatus(id: string): Promise<{ ok: boolean; error?: string }> {
     const patch: Record<string, unknown> = { status: status || "successful" };
     if (provider) patch.provider = provider;
     if (title) patch.title = String(title);
-    await supabase.from("transactions").update(patch).eq("id", id);
+    if (recipient && String(recipient).trim()) patch.recipient = String(recipient).trim();
+    const { error } = await supabase.from("transactions").update(patch).eq("id", id);
+    if (error) {
+      console.error("❌ transactions status patch failed:", error.message, { id, status: patch.status });
+      return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  }
+
+  async function findExisting(): Promise<{ id: string } | null> {
+    if (!ref) return null;
+    const { data, error } = await supabase
+      .from("transactions")
+      .select("id")
+      .eq("user_id", user_id)
+      .eq("reference", ref)
+      .maybeSingle();
+    if (error) throw error;
+    return data || null;
   }
 
   try {
-    if (ref) {
-      const { data: existing } = await supabase
-        .from("transactions")
-        .select("id")
-        .eq("user_id", user_id)
-        .eq("reference", ref)
-        .maybeSingle();
-      if (existing) {
-        await patchStatus(existing.id);
-        await attachOptional(existing.id);
-        return;
-      }
+    const existing = await findExisting();
+    if (existing) {
+      const patched = await patchStatus(existing.id);
+      await attachOptional(existing.id);
+      return patched.ok
+        ? { ok: true, duplicate: true, id: existing.id }
+        : { ok: false, duplicate: true, id: existing.id, error: patched.error };
     }
     const { data: inserted, error } = await supabase
       .from("transactions")
@@ -201,25 +256,27 @@ export async function logTx(args: {
       .maybeSingle();
     if (error) throw error;
     await attachOptional(inserted?.id);
+    return { ok: true, id: inserted?.id };
   } catch (err: any) {
+    // Unique index on (user_id, reference) means a concurrent request for the
+    // SAME order won the race — patch that row instead of failing/duplicating.
     if (ref && err?.code === "23505") {
       try {
-        const { data: existing } = await supabase
-          .from("transactions")
-          .select("id")
-          .eq("user_id", user_id)
-          .eq("reference", ref)
-          .maybeSingle();
+        const existing = await findExisting();
         if (existing) {
-          await patchStatus(existing.id);
+          const patched = await patchStatus(existing.id);
           await attachOptional(existing.id);
+          return patched.ok
+            ? { ok: true, duplicate: true, id: existing.id }
+            : { ok: false, duplicate: true, id: existing.id, error: patched.error };
         }
       } catch (e2: any) {
-        console.warn("âš ï¸ transactions idempotent-repatch failed:", e2.message);
+        console.error("❌ transactions idempotent-repatch failed:", e2?.message || e2);
+        return { ok: false, duplicate: true, error: e2?.message || String(e2) };
       }
-      return;
     }
-    console.warn("âš ï¸ transactions log failed:", err.message);
+    console.error("❌ transactions log failed:", err?.message || err, { ref, service_type, status });
+    return { ok: false, error: err?.message || String(err) };
   }
 }
 
@@ -323,71 +380,136 @@ export async function requireAdmin(req: Request): Promise<any> {
 }
 
 // ---------------------------------------------------------------------------
-// Provider response inspection (bigiFailed / bigiPending / bigiErrorMessage)
+// Provider response inspection
+//
+// Only EXPLICIT status signals are trusted: `success` (bool/string), `status`
+// (string/number), `status_code`, and a non-empty `error`/`errors` field.
+// Free-text fields (`message`, `api_response`, `detail`, `code`) are NEVER
+// treated as failure indicators — they only supply the human-readable error
+// message via bigiErrorMessage(). If a 2xx provider response carries no
+// explicit status signal at all the outcome is "unknown" (kept pending and
+// reconciled), never silently assumed successful.
 // ---------------------------------------------------------------------------
-const FAILURE_KEY_HINTS = ["success", "status", "error", "code", "status_code", "statuscode", "api_response", "detail", "message"];
-const FAILURE_VALUE_HINTS = ["false", "0", "no", "failed", "error", "failure", "fail", "declined", "cancelled", "invalid"];
-const PENDING_VALUE_HINTS = ["pending", "processing", "queued", "waiting", "in_progress", "in progress", "submitted", "running"];
+const SUCCESS_STATUSES = new Set(["success", "successful", "delivered", "completed", "complete", "done", "ok", "1", "true"]);
+const FAILURE_STATUSES = new Set(["failed", "fail", "error", "declined", "cancelled", "canceled", "reversed", "refunded", "rejected", "invalid", "0", "false"]);
+const PENDING_STATUSES = new Set(["pending", "processing", "queued", "waiting", "in_progress", "in progress", "submitted", "running", "initiated"]);
 
-export function bigiFailed(node: any, depth = 0): boolean {
-  if (!node || depth > 3) return false;
-  if (typeof node === "string") return FAILURE_VALUE_HINTS.includes(node.toLowerCase());
-  if (typeof node !== "object" || Array.isArray(node)) return false;
+export type ProviderOutcome = "success" | "failed" | "pending" | "unknown";
 
-  const isFailureValue = (v: unknown) => {
-    if (v === false) return true;
-    if (typeof v === "number") return v >= 400;
-    if (typeof v === "string") return FAILURE_VALUE_HINTS.includes(v.toLowerCase());
-    return false;
-  };
+function collectProviderSignals(
+  node: any,
+  depth: number,
+  out: { success: boolean; failed: boolean; pending: boolean },
+): void {
+  if (node === null || node === undefined || depth > 4) return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectProviderSignals(item, depth + 1, out);
+    return;
+  }
+  if (typeof node !== "object") return;
 
   for (const key of Object.keys(node)) {
     const lk = key.toLowerCase();
-    if (!FAILURE_KEY_HINTS.includes(lk)) continue;
-    const v = node[key];
-    if (lk === "error" && v) return true;
-    if (isFailureValue(v)) return true;
+    const v = (node as any)[key];
+    if (lk === "success") {
+      if (v === false) out.failed = true;
+      else if (v === true) out.success = true;
+      else if (typeof v === "string") {
+        const s = v.trim().toLowerCase();
+        if (FAILURE_STATUSES.has(s)) out.failed = true;
+        else if (SUCCESS_STATUSES.has(s)) out.success = true;
+      }
+      continue;
+    }
+    if (lk === "status" || lk === "order_status" || lk === "orderstatus") {
+      if (typeof v === "string") {
+        const s = v.trim().toLowerCase();
+        if (FAILURE_STATUSES.has(s)) out.failed = true;
+        else if (PENDING_STATUSES.has(s)) out.pending = true;
+        else if (SUCCESS_STATUSES.has(s)) out.success = true;
+      } else if (typeof v === "number") {
+        if (v >= 400) out.failed = true;
+        else if (v >= 200 && v < 300) out.success = true;
+      }
+      continue;
+    }
+    if (lk === "status_code" || lk === "statuscode") {
+      const n = Number(v);
+      if (Number.isFinite(n)) {
+        if (n >= 400) out.failed = true;
+        else if (n >= 200 && n < 300) out.success = true;
+      }
+      continue;
+    }
+    if (lk === "error") {
+      if (typeof v === "string") {
+        const s = v.trim().toLowerCase();
+        if (s && !["none", "null", "nil", "false", "ok", "success"].includes(s)) out.failed = true;
+      } else if (v === true) {
+        out.failed = true;
+      } else if (v && typeof v === "object") {
+        if (Array.isArray(v) ? v.length > 0 : Object.keys(v).length > 0) out.failed = true;
+      }
+      continue;
+    }
+    if (lk === "errors" && Array.isArray(v) && v.length > 0) out.failed = true;
   }
 
-  const nested = node.data;
-  if (nested && typeof nested === "object") {
-    if (Array.isArray(nested)) return nested.some((item) => bigiFailed(item, depth + 1));
-    return bigiFailed(nested, depth + 1);
+  for (const k of ["data", "result"]) {
+    const nested = (node as any)[k];
+    if (nested && typeof nested === "object") collectProviderSignals(nested, depth + 1, out);
   }
-  return false;
 }
 
-export function bigiPending(node: any, depth = 0): boolean {
-  if (!node || depth > 3) return false;
-  if (typeof node === "string") return PENDING_VALUE_HINTS.includes(node.toLowerCase());
-  if (typeof node !== "object" || Array.isArray(node)) return false;
-
-  const isPendingValue = (v: unknown) => {
-    if (typeof v === "string") return PENDING_VALUE_HINTS.includes(v.toLowerCase());
-    return false;
-  };
-
-  for (const key of Object.keys(node)) {
-    const lk = key.toLowerCase();
-    if (!FAILURE_KEY_HINTS.includes(lk)) continue;
-    const v = node[key];
-    if (isPendingValue(v)) return true;
+/** Classifies a provider purchase response as success / failed / pending / unknown. */
+export function classifyProviderResponse(response: any): ProviderOutcome {
+  if (response === null || response === undefined) return "unknown";
+  if (typeof response === "string") {
+    const s = response.trim().toLowerCase();
+    if (FAILURE_STATUSES.has(s)) return "failed";
+    if (PENDING_STATUSES.has(s)) return "pending";
+    if (SUCCESS_STATUSES.has(s)) return "success";
+    return "unknown";
   }
+  if (typeof response !== "object") return "unknown";
+  const out = { success: false, failed: false, pending: false };
+  collectProviderSignals(response, 0, out);
+  if (out.failed) return "failed";
+  if (out.pending) return "pending";
+  if (out.success) return "success";
+  return "unknown";
+}
 
-  const nested = node.data;
-  if (nested && typeof nested === "object") {
-    if (Array.isArray(nested)) return nested.some((item) => bigiPending(item, depth + 1));
-    return bigiPending(nested, depth + 1);
-  }
-  return false;
+/** @deprecated use classifyProviderResponse(response) === "failed" */
+export function bigiFailed(node: any): boolean {
+  return classifyProviderResponse(node) === "failed";
+}
+
+/** @deprecated use classifyProviderResponse(response) === "pending" */
+export function bigiPending(node: any): boolean {
+  return classifyProviderResponse(node) === "pending";
 }
 
 export function bigiErrorMessage(data: any, fallback: string): string {
-  return (
-    data?.message ||
-    data?.detail ||
-    data?.api_response ||
-    (typeof data?.error === "string" ? data.error : data?.error?.message) ||
-    fallback
-  );
+  const pick = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+  const from = (node: any): string | null => {
+    if (!node || typeof node !== "object") return null;
+    return (
+      pick(node.message) ||
+      pick(node.detail) ||
+      pick(node.api_response) ||
+      (typeof node.error === "string" ? pick(node.error) : pick(node.error?.message)) ||
+      pick(node.data?.message) ||
+      pick(node.data?.detail) ||
+      pick(node.data?.api_response) ||
+      (typeof node.data?.error === "string" ? pick(node.data.error) : pick(node.data?.error?.message))
+    );
+  };
+  if (Array.isArray(data)) {
+    for (const item of data) {
+      const m = from(item);
+      if (m) return m;
+    }
+  }
+  return from(data) || fallback;
 }

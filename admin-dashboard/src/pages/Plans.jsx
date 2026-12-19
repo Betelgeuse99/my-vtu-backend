@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { api } from '../api/client'
 import { useToast } from '../components/Toast'
-import { Loader2, Save, Wifi, ToggleLeft, ToggleRight } from 'lucide-react'
+import { Loader2, Save, Wifi, ToggleLeft, ToggleRight, RefreshCw, AlertTriangle, CheckCircle2 } from 'lucide-react'
 
 // Registry order used everywhere by the app/web/DB (data_plans.network_id):
 // 1=MTN, 2=Airtel, 3=Glo, 4=9mobile. This used to be reversed (2=Glo/3=Airtel),
@@ -194,6 +194,8 @@ export default function Plans() {
   const [alrLoading, setAlrLoading] = useState(true)
   const [editingId, setEditingId] = useState(null)
   const [provider, setProvider] = useState('bigisub')
+  const [syncStatus, setSyncStatus] = useState(null)
+  const [syncing, setSyncing] = useState(false)
   const toast = useToast()
 
   const fetchBigiPlans = useCallback(async () => {
@@ -232,11 +234,44 @@ export default function Plans() {
     } catch {}
   }, [])
 
+  const fetchSyncStatus = useCallback(async () => {
+    try {
+      const res = await api.get('/admin/plans/sync-status')
+      setSyncStatus(res.data.data || null)
+    } catch {
+      // Non-fatal: plan list still works even if sync status can't be read.
+    }
+  }, [])
+
+  const handleSyncNow = async () => {
+    if (syncing) return
+    setSyncing(true)
+    try {
+      const res = await api.post('/admin/plans/sync', {})
+      toast.success(res.data?.message || 'Catalog synced successfully')
+      await Promise.all([fetchBigiPlans(), fetchAlrPlans(), fetchSyncStatus()])
+    } catch (err) {
+      const msg = err.response?.data?.message || err.message || 'Catalog sync failed'
+      toast.error(msg)
+      await fetchSyncStatus()
+    } finally {
+      setSyncing(false)
+    }
+  }
+
   useEffect(() => {
     fetchBigiPlans()
     fetchAlrPlans()
     fetchActiveProvider()
-  }, [network])
+    fetchSyncStatus()
+  }, [network, fetchBigiPlans, fetchAlrPlans, fetchActiveProvider, fetchSyncStatus])
+
+  const syncStale = syncStatus && (syncStatus.stale === true || syncStatus.last_status === 'never')
+  const syncFailed = syncStatus?.last_status === 'error'
+  const syncSummary = syncStatus?.last_summary
+  const lastSyncLabel = syncStatus?.last_success_at
+    ? new Date(syncStatus.last_success_at).toLocaleString()
+    : 'Never'
 
   return (
     <div className="space-y-6">
@@ -268,6 +303,55 @@ export default function Plans() {
           {provider === 'alrahuz' ? 'Alrahuzdata' : 'Bigisub'}
         </span>
         <span className="text-slate-500">(change in Provider Routing)</span>
+      </div>
+
+      <div className={`rounded-xl border-2 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${
+        syncFailed ? 'bg-red-950/30 border-red-700/60' : syncStale ? 'bg-amber-950/30 border-amber-700/60' : 'bg-slate-800 border-slate-700'
+      }`}>
+        <div className="flex items-start gap-3">
+          {syncFailed ? (
+            <AlertTriangle size={20} className="text-red-400 mt-0.5 shrink-0" />
+          ) : syncStale ? (
+            <AlertTriangle size={20} className="text-amber-400 mt-0.5 shrink-0" />
+          ) : (
+            <CheckCircle2 size={20} className="text-emerald-400 mt-0.5 shrink-0" />
+          )}
+          <div className="space-y-1">
+            <h2 className="text-sm font-bold text-slate-100">Provider catalog auto-sync</h2>
+            {!syncStatus ? (
+              <p className="text-xs text-slate-400">Loading sync status…</p>
+            ) : (
+              <>
+                <p className="text-xs text-slate-300">
+                  Last successful sync: <span className="font-semibold text-slate-100">{lastSyncLabel}</span>
+                  {syncStatus.last_duration_ms != null ? <span className="text-slate-500"> ({Math.round(Number(syncStatus.last_duration_ms) / 100) / 10}s)</span> : null}
+                </p>
+                {syncSummary ? (
+                  <p className="text-xs text-slate-400">
+                    Active plans: <span className="font-semibold text-slate-200">{syncSummary.activeFinal}</span>
+                    {' '}(Alrahuz {syncSummary.activeAlr}, Bigisub {syncSummary.activeBigi})
+                    {' · '}Changed this run: {syncSummary.updates} updated, {syncSummary.inserts} new, {syncSummary.retirements} retired
+                  </p>
+                ) : null}
+                {syncFailed && syncStatus.last_error ? (
+                  <p className="text-xs font-medium text-red-300">Last sync failed: {syncStatus.last_error}</p>
+                ) : syncStale ? (
+                  <p className="text-xs font-medium text-amber-300">Catalog is stale (scheduled sync has not succeeded in the last {syncStatus.stale_after_minutes || 90} minutes). Run a sync now.</p>
+                ) : (
+                  <p className="text-xs text-slate-400">Auto-sync runs every 30 minutes. Use “Sync now” after a provider changes prices or plans.</p>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+        <button
+          onClick={handleSyncNow}
+          disabled={syncing}
+          className="btn-primary !px-4 !py-2 !text-xs shrink-0 disabled:opacity-60"
+        >
+          {syncing ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
+          {syncing ? 'Syncing providers…' : 'Sync now'}
+        </button>
       </div>
 
       <ProviderTable plans={bigiPlans} provider="bigisub" editingId={editingId} setEditingId={setEditingId} onSave={fetchBigiPlans} loading={bigiLoading} />

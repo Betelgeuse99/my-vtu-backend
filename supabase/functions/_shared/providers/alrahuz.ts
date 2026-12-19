@@ -10,15 +10,121 @@
 // scrape the same JSON/HTML endpoints the buy pages use (/ajax/load_plans/,
 // /ajax/loadcableplans/). The scrape is faithful to the Node original.
 
-import { requestJson, getSetCookie } from "../net.ts";
+import { requestJson, getSetCookie, type JsonResponse, type RequestJsonOptions } from "../net.ts";
 
 const ALRAHUZ_BASE = Deno.env.get("ALRAHUZ_BASE_URL") || "https://alrahuzdata.com.ng";
 const ALRAHUZ_TOKEN = Deno.env.get("ALRAHUZ_API_TOKEN") || Deno.env.get("ALRAHUZ_TOKEN") || "";
 const ALRAHUZ_WEB_USER = Deno.env.get("ALRAHUZ_WEB_USER") || "";
 const ALRAHUZ_WEB_PASS = Deno.env.get("ALRAHUZ_WEB_PASS") || "";
 
-function apiHeaders() {
-  return { Authorization: "Token " + ALRAHUZ_TOKEN, "Content-Type": "application/json" };
+interface ApiAuth {
+  header: string;
+  /** Epoch ms after which this credential should be refreshed. Infinity for a long-lived token. */
+  expiresAt: number;
+}
+
+let apiAuthCache: ApiAuth | null = null;
+let apiAuthRefresh: string | null = null;
+/** Set when the configured reseller token was rejected, so we stop using it. */
+let configuredTokenRejected = false;
+
+/** Reads `exp` from a JWT without verifying it (the server verifies). */
+function jwtExpiryMs(token: string): number | null {
+  try {
+    const payload = token.split(".")[1] || "";
+    const b64 = payload.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const json = JSON.parse(atob(padded));
+    return typeof json?.exp === "number" ? json.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Long-lived reseller tokens are only issued to API/Super accounts. Any
+ * account can instead exchange its username/password for a JWT via
+ * POST /api/v1/authorize/ (documented auth option; ~1 year TTL). Used as a
+ * fallback when ALRAHUZ_API_TOKEN is absent or rejected.
+ */
+async function authorizeWithPassword(): Promise<ApiAuth> {
+  if (!ALRAHUZ_WEB_USER || !ALRAHUZ_WEB_PASS) {
+    throw new Error("Alrahuz API credentials missing (ALRAHUZ_API_TOKEN or ALRAHUZ_WEB_USER/ALRAHUZ_WEB_PASS)");
+  }
+  const res = await requestJson(ALRAHUZ_BASE + "/api/v1/authorize/", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: { username: ALRAHUZ_WEB_USER, password: ALRAHUZ_WEB_PASS },
+    timeoutMs: 15000,
+  });
+  const data = res.data as any;
+  const access = typeof data?.access === "string" ? data.access : "";
+  if (!access) throw new Error("Alrahuz authorize did not return an access token");
+  if (typeof data?.refresh === "string" && data.refresh) apiAuthRefresh = data.refresh;
+  const expiresAt = jwtExpiryMs(access) ?? Date.now() + 55 * 60 * 1000;
+  apiAuthCache = { header: "Bearer " + access, expiresAt };
+  return apiAuthCache;
+}
+
+async function refreshAuthorization(): Promise<ApiAuth | null> {
+  if (!apiAuthRefresh) return null;
+  try {
+    const res = await requestJson(ALRAHUZ_BASE + "/api/v1/token/refresh/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: { refresh: apiAuthRefresh },
+      timeoutMs: 15000,
+    });
+    const data = res.data as any;
+    const access = typeof data?.access === "string" ? data.access : "";
+    if (!access) return null;
+    if (typeof data?.refresh === "string" && data.refresh) apiAuthRefresh = data.refresh;
+    const expiresAt = jwtExpiryMs(access) ?? Date.now() + 55 * 60 * 1000;
+    apiAuthCache = { header: "Bearer " + access, expiresAt };
+    return apiAuthCache;
+  } catch (e: any) {
+    console.warn("⚠️ Alrahuz JWT refresh failed:", e?.message || e);
+    return null;
+  }
+}
+
+async function apiAuth(): Promise<ApiAuth> {
+  if (ALRAHUZ_TOKEN && !configuredTokenRejected) {
+    return { header: "Token " + ALRAHUZ_TOKEN, expiresAt: Infinity };
+  }
+  if (apiAuthCache && Date.now() < apiAuthCache.expiresAt - 60_000) return apiAuthCache;
+  const refreshed = await refreshAuthorization();
+  if (refreshed) return refreshed;
+  return await authorizeWithPassword();
+}
+
+/**
+ * Authenticated request to the Alrahuz API. If auth is rejected with 401,
+ * re-authorize with the account credentials and retry ONCE. A 401 means the
+ * provider rejected authentication before processing the order, so retrying
+ * cannot duplicate a purchase.
+ */
+async function apiRequest(path: string, opts: RequestJsonOptions): Promise<JsonResponse> {
+  const auth = await apiAuth();
+  const call = (header: string) =>
+    requestJson(ALRAHUZ_BASE + path, {
+      ...opts,
+      headers: { ...(opts.headers || {}), Authorization: header },
+    });
+
+  try {
+    return await call(auth.header);
+  } catch (err: any) {
+    const status = Number(err?.response?.status || err?.status || 0);
+    if (status !== 401 || !ALRAHUZ_WEB_USER || !ALRAHUZ_WEB_PASS) throw err;
+
+    if (auth.header.startsWith("Token ")) configuredTokenRejected = true;
+    apiAuthCache = null;
+    apiAuthRefresh = null;
+    const fresh = await authorizeWithPassword();
+    console.warn("⚠️ Alrahuz API auth rejected — retried with a fresh JWT");
+    return await call(fresh.header);
+  }
 }
 
 const apiClient = {
@@ -30,15 +136,15 @@ const apiClient = {
       timeoutMs?: number;
     } = {},
   ) =>
-    requestJson(ALRAHUZ_BASE + path, {
-      headers: { ...apiHeaders(), ...(opts.headers || {}) },
+    apiRequest(path, {
+      headers: opts.headers,
       query: opts.query,
       timeoutMs: opts.timeoutMs ?? 15000,
     }),
   post: (path: string, body: unknown, extraHeaders?: Record<string, string>) =>
-    requestJson(ALRAHUZ_BASE + path, {
+    apiRequest(path, {
       method: "POST",
-      headers: { ...apiHeaders(), ...(extraHeaders || {}) },
+      headers: extraHeaders,
       body,
     }),
 };
@@ -209,6 +315,8 @@ export async function queryRecentOrder(args: {
   carrier?: string | null;
   plan?: string | number | null;
   minutes?: number;
+  /** Absolute lower bound (epoch ms). Defaults to now - minutes. */
+  sinceMs?: number;
 }): Promise<{ matches: Array<Record<string, unknown>>; order: Record<string, unknown> | null }> {
   const phone = String(args.mobile_number || "").replace(/[^0-9]/g, "");
   if (!phone) return { matches: [], order: null };
@@ -226,7 +334,7 @@ export async function queryRecentOrder(args: {
     return { matches: [], order: null };
   }
 
-  const since = Date.now() - (args.minutes ?? 40) * 60 * 1000;
+  const since = args.sinceMs ?? (Date.now() - (args.minutes ?? 40) * 60 * 1000);
   const netId = args.service === "data" && args.carrier
     ? CARRIER_TO_ALRAHUZ[String(args.carrier).toUpperCase()]
     : null;
@@ -242,7 +350,10 @@ export async function queryRecentOrder(args: {
         Math.abs(Number((o as any).amount || (o as any).paid_amount || 0) - Number(args.amount)) > 1) return false;
       return true;
     })
-    .sort((a, b) => Date.parse(String((b as any).create_date || 0)) - Date.parse(String((a as any).create_date || 0)));
+    // Oldest-first: the order that belongs to this claim was created after the
+    // debit, so the earliest match at/after the claim is the best candidate.
+    // (Newest-first would let a later identical purchase be attributed here.)
+    .sort((a, b) => Date.parse(String((a as any).create_date || 0)) - Date.parse(String((b as any).create_date || 0)));
 
   return { matches, order: matches[0] || null };
 }
@@ -312,7 +423,7 @@ let cablePlansCache: { ts: number; data: Record<number, Array<Record<string, unk
 const CABLE_PLANS_TTL_MS = 5 * 60 * 1000;
 
 export async function getCablePlans(cablename: string | number | null): Promise<Array<Record<string, unknown>>> {
-  const code = cableCode(cablename);
+  const code = cableCode(cablename === null || cablename === undefined ? null : String(cablename));
   if (code == null) return [];
 
   const now = Date.now();

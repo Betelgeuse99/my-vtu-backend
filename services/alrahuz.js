@@ -32,14 +32,128 @@ const ALRAHUZ_TOKEN = process.env.ALRAHUZ_API_TOKEN || process.env.ALRAHUZ_TOKEN
 const ALRAHUZ_WEB_USER = process.env.ALRAHUZ_WEB_USER || "";
 const ALRAHUZ_WEB_PASS = process.env.ALRAHUZ_WEB_PASS || "";
 
-const apiClient = axios.create({
-  baseURL: ALRAHUZ_BASE,
-  headers: {
-    Authorization: `Token ${ALRAHUZ_TOKEN}`,
-    "Content-Type": "application/json",
-  },
-  timeout: 30000,
-});
+// ---------------------------------------------------------------------
+// API auth — same logic as supabase/functions/_shared/providers/alrahuz.ts
+//
+// Long-lived reseller tokens are only issued to API/Super accounts. Any
+// account can exchange its username/password for a JWT via
+// POST /api/v1/authorize/ (~1 year TTL), and refresh it via
+// POST /api/v1/token/refresh/. Use ALRAHUZ_API_TOKEN when valid; otherwise
+// (or when it is rejected with 401) fall back to the account JWT.
+// ---------------------------------------------------------------------
+let apiAuthCache = null; // { header, expiresAt }
+let apiAuthRefresh = null;
+let configuredTokenRejected = false;
+
+function jwtExpiryMs(token) {
+  try {
+    const payload = String(token || "").split(".")[1] || "";
+    const b64 = payload.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+    const json = JSON.parse(Buffer.from(padded, "base64").toString("utf8"));
+    return typeof json?.exp === "number" ? json.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+async function authorizeWithPassword() {
+  if (!ALRAHUZ_WEB_USER || !ALRAHUZ_WEB_PASS) {
+    throw new Error("Alrahuz API credentials missing (ALRAHUZ_API_TOKEN or ALRAHUZ_WEB_USER/ALRAHUZ_WEB_PASS)");
+  }
+  const res = await axios.post(
+    ALRAHUZ_BASE + "/api/v1/authorize/",
+    { username: ALRAHUZ_WEB_USER, password: ALRAHUZ_WEB_PASS },
+    { headers: { "Content-Type": "application/json" }, timeout: 15000 }
+  );
+  const data = res.data || {};
+  const access = typeof data.access === "string" ? data.access : "";
+  if (!access) throw new Error("Alrahuz authorize did not return an access token");
+  if (typeof data.refresh === "string" && data.refresh) apiAuthRefresh = data.refresh;
+  apiAuthCache = {
+    header: "Bearer " + access,
+    expiresAt: jwtExpiryMs(access) ?? Date.now() + 55 * 60 * 1000,
+  };
+  return apiAuthCache;
+}
+
+async function refreshAuthorization() {
+  if (!apiAuthRefresh) return null;
+  try {
+    const res = await axios.post(
+      ALRAHUZ_BASE + "/api/v1/token/refresh/",
+      { refresh: apiAuthRefresh },
+      { headers: { "Content-Type": "application/json" }, timeout: 15000 }
+    );
+    const data = res.data || {};
+    const access = typeof data.access === "string" ? data.access : "";
+    if (!access) return null;
+    if (typeof data.refresh === "string" && data.refresh) apiAuthRefresh = data.refresh;
+    apiAuthCache = {
+      header: "Bearer " + access,
+      expiresAt: jwtExpiryMs(access) ?? Date.now() + 55 * 60 * 1000,
+    };
+    return apiAuthCache;
+  } catch (err) {
+    console.warn("⚠️ Alrahuz JWT refresh failed:", err.response?.status || err.message);
+    return null;
+  }
+}
+
+async function apiAuth() {
+  if (ALRAHUZ_TOKEN && !configuredTokenRejected) {
+    return { header: "Token " + ALRAHUZ_TOKEN, expiresAt: Infinity };
+  }
+  if (apiAuthCache && Date.now() < apiAuthCache.expiresAt - 60000) return apiAuthCache;
+  const refreshed = await refreshAuthorization();
+  if (refreshed) return refreshed;
+  return authorizeWithPassword();
+}
+
+/**
+ * Authenticated request to the Alrahuz API. A 401 means the provider rejected
+ * authentication before processing the request, so retrying once with a
+ * fresh JWT cannot duplicate a purchase.
+ */
+async function apiRequest(method, path, { data, params, headers, timeout } = {}) {
+  const auth = await apiAuth();
+  const call = (header) =>
+    axios({
+      method,
+      baseURL: ALRAHUZ_BASE,
+      url: path,
+      data,
+      params,
+      headers: {
+        ...(headers || {}),
+        Authorization: header,
+        ...(data !== undefined ? { "Content-Type": "application/json" } : {}),
+      },
+      timeout: timeout || 30000,
+    });
+
+  try {
+    return await call(auth.header);
+  } catch (err) {
+    const status = Number(err?.response?.status || 0);
+    if (status !== 401 || !ALRAHUZ_WEB_USER || !ALRAHUZ_WEB_PASS) throw err;
+
+    if (auth.header.startsWith("Token ")) configuredTokenRejected = true;
+    apiAuthCache = null;
+    apiAuthRefresh = null;
+    const fresh = await authorizeWithPassword();
+    console.warn("⚠️ Alrahuz API auth rejected — retried with a fresh JWT");
+    return call(fresh.header);
+  }
+}
+
+// axios-shaped wrapper: get(path, { params, headers, timeout }), post(path, body, config)
+const apiClient = {
+  get: (path, config = {}) =>
+    apiRequest("get", path, { params: config.params, headers: config.headers, timeout: config.timeout }),
+  post: (path, body, config = {}) =>
+    apiRequest("post", path, { data: body, params: config.params, headers: config.headers, timeout: config.timeout }),
+};
 
 // Network IDs on Alrahuzdata: 1=MTN, 2=GLO, 3=9MOBILE, 4=AIRTEL, 5=SMILE.
 // The Android app's registry is 1=MTN, 2=AIRTEL, 3=GLO, 4=9MOBILE (see
