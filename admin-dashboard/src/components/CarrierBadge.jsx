@@ -54,13 +54,19 @@ export default function CarrierBadge({ provider }) {
     bg: 'bg-slate-700', text: 'text-slate-300', border: 'border-slate-600', glyph: carrier.charAt(0),
   }
   const logo = logoForCarrier(carrier)
+  // DisCo logos (e.g. KANO-ELECTRIC) are wide wordmarks — give them more
+  // width/height and a white backing so they stay recognisable inside the table.
+  const isDisco = String(carrier).includes('ELECTRIC') || String(carrier).includes('POWER')
+  const logoClass = isDisco
+    ? 'h-6 w-auto max-w-[64px] rounded-[3px] object-contain shrink-0 bg-white p-0.5'
+    : 'w-5 h-5 rounded-[3px] object-contain shrink-0 bg-white p-0.5'
   return (
     <span className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-md border ${brand.bg} ${brand.border}`}>
       {logo ? (
         <img
           src={logo}
           alt={`${carrier} logo`}
-          className="w-4 h-4 rounded-[3px] object-contain shrink-0"
+          className={logoClass}
           draggable={false}
         />
       ) : (
