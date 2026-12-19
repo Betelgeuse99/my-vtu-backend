@@ -1,4 +1,5 @@
 import React from 'react'
+import { NETWORK_LOGO_BY_NAME } from '../lib/networkLogos'
 
 // ------------------------------------------------------------------
 // CARRIER BADGE — the single seam that abstracts the upstream VTU gateway
@@ -52,11 +53,21 @@ export default function CarrierBadge({ provider }) {
   const brand = BRANDS[carrier] || {
     bg: 'bg-slate-700', text: 'text-slate-300', border: 'border-slate-600', glyph: carrier.charAt(0),
   }
+  const logo = NETWORK_LOGO_BY_NAME[carrier]
   return (
     <span className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-md border ${brand.bg} ${brand.border}`}>
-      <span className={`w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-black ${brand.text} ${brand.bg}`}>
-        {brand.glyph}
-      </span>
+      {logo ? (
+        <img
+          src={logo}
+          alt={`${carrier} logo`}
+          className="w-4 h-4 rounded-[3px] object-contain shrink-0"
+          draggable={false}
+        />
+      ) : (
+        <span className={`w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-black ${brand.text} ${brand.bg}`}>
+          {brand.glyph}
+        </span>
+      )}
       <span className={`text-[10px] uppercase tracking-wide font-medium ${brand.text}`}>{carrier}</span>
     </span>
   )

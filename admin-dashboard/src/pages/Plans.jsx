@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { api } from '../api/client'
 import { useToast } from '../components/Toast'
+import { NETWORK_LOGOS } from '../lib/networkLogos'
 import { Loader2, Save, Wifi, ToggleLeft, ToggleRight, RefreshCw, AlertTriangle, CheckCircle2 } from 'lucide-react'
 
 // Registry order used everywhere by the app/web/DB (data_plans.network_id):
@@ -285,12 +286,18 @@ export default function Plans() {
             <button
               key={id}
               onClick={() => setNetwork(Number(id))}
-              className={`px-4 py-2 rounded-lg text-sm font-bold transition-all ${
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold transition-all ${
                 network === Number(id)
                   ? 'bg-brand-600 text-white shadow-sm'
                   : 'text-slate-300 hover:text-slate-100 hover:bg-slate-600'
               }`}
             >
+              <img
+                src={NETWORK_LOGOS[Number(id)]}
+                alt={`${name} logo`}
+                className="w-4 h-4 rounded-[3px] object-contain shrink-0"
+                draggable={false}
+              />
               {name}
             </button>
           ))}
