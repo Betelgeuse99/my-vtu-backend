@@ -896,16 +896,31 @@ app.post("/api/v2/webhooks/squad", async (req, res) => {
 // -------------------------------------------------------------
 // 4. BIGISUB VTU & UTILITIES ENGINE
 // -------------------------------------------------------------
-// Minimum airtime amount depends on the active provider (Alrahuz ₦100, Bigisub ₦25).
+// Minimum airtime depends on the ACTIVE provider and network:
+//   Alrahuz  -> ₦100 on every network
+//   Bigisub  -> MTN ₦25; Airtel/Glo/9mobile ₦50
+const AIRTIME_MIN_BY_PROVIDER = {
+  alrahuz: { mtn: 100, airtel: 100, glo: 100, "9mobile": 100 },
+  bigisub: { mtn: 25, airtel: 50, glo: 50, "9mobile": 50 },
+};
+function airtimeMinimumsFor(provider) {
+  return { ...(AIRTIME_MIN_BY_PROVIDER[provider] || AIRTIME_MIN_BY_PROVIDER.bigisub) };
+}
+function minAirtimeFor(provider, network) {
+  const table = AIRTIME_MIN_BY_PROVIDER[provider] || AIRTIME_MIN_BY_PROVIDER.bigisub;
+  const key = String(network || "").toLowerCase();
+  return table[key] || Math.min(...Object.values(table));
+}
+
 app.get("/api/v2/vtu/airtime/config", async (_req, res) => {
   try {
     const provider = await getActiveProvider("airtime");
-    const minAmount = provider === "alrahuz" ? 100 : 25;
     res.json({
       success: true,
       provider,
       provider_label: provider === "alrahuz" ? "Alrahuzdata" : "Bigisub",
-      min_amount: minAmount,
+      min_amount: minAirtimeFor(provider, null),
+      min_by_network: airtimeMinimumsFor(provider),
       currency: "NGN",
     });
   } catch (err) {
@@ -929,11 +944,12 @@ app.post("/api/v2/vtu/airtime/purchase", async (req, res) => {
     // Route to the ACTIVE provider for airtime (provider_routing) — same as
     // the data route. Never silently buy from Bigisub when Alrahuz is toggled.
     const provider = await getActiveProvider("airtime");
-    const minAirtime = provider === "alrahuz" ? 100 : 25;
+    const networkKey = String(canonicalNetworkName(network) || "").toLowerCase();
+    const minAirtime = minAirtimeFor(provider, networkKey);
     if (price < minAirtime) {
       return res.status(400).json({
         success: false,
-        message: `Minimum airtime for ${provider === "alrahuz" ? "Alrahuzdata" : "Bigisub"} is ₦${minAirtime}.`,
+        message: `Minimum airtime for ${canonicalNetworkName(network) || "this network"} on ${provider === "alrahuz" ? "Alrahuzdata" : "Bigisub"} is ₦${minAirtime}.`,
       });
     }
 

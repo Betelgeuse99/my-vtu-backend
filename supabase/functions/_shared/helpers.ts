@@ -84,11 +84,25 @@ export async function getActiveProvider(service: string): Promise<"bigisub" | "a
 }
 
 /**
- * Minimum airtime amount (NGN) accepted by the active provider.
- * Alrahuz enforces ₦100; Bigisub accepts from ₦25.
+ * Minimum airtime amounts (NGN) by active provider and network slug.
+ * Alrahuz enforces ₦100 on every network. Bigisub accepts ₦25 on MTN, while
+ * Airtel/Glo/9mobile have a ₦50 minimum (sub-₦50 orders get refunded).
  */
-export function minAirtimeForProvider(provider: string): number {
-  return provider === "alrahuz" ? 100 : 25;
+export const AIRTIME_MINIMUMS: Record<string, Record<string, number>> = {
+  alrahuz: { mtn: 100, airtel: 100, glo: 100, "9mobile": 100 },
+  bigisub: { mtn: 25, airtel: 50, glo: 50, "9mobile": 50 },
+};
+
+export function airtimeMinimumsForProvider(provider: string): Record<string, number> {
+  return { ...(AIRTIME_MINIMUMS[provider] || AIRTIME_MINIMUMS.bigisub) };
+}
+
+export function minAirtimeForProvider(provider: string, network?: string | null): number {
+  const table = AIRTIME_MINIMUMS[provider] || AIRTIME_MINIMUMS.bigisub;
+  const key = String(network || "").trim().toLowerCase();
+  if (key && table[key]) return table[key];
+  // Provider floor (lowest network minimum) when no network was supplied.
+  return Math.min(...Object.values(table));
 }
 
 export function effectiveRetailPrice(planRow: any, provider: string): number {
@@ -507,17 +521,28 @@ export function bigiPending(node: any): boolean {
 
 export function bigiErrorMessage(data: any, fallback: string): string {
   const pick = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+  const pickError = (e: unknown): string | null => {
+    if (typeof e === "string") return pick(e);
+    if (Array.isArray(e)) {
+      for (const item of e) {
+        const m = pick(item) || pick((item as any)?.message);
+        if (m) return m;
+      }
+      return null;
+    }
+    return pick((e as any)?.message);
+  };
   const from = (node: any): string | null => {
     if (!node || typeof node !== "object") return null;
     return (
       pick(node.message) ||
       pick(node.detail) ||
       pick(node.api_response) ||
-      (typeof node.error === "string" ? pick(node.error) : pick(node.error?.message)) ||
+      pickError(node.error) ||
       pick(node.data?.message) ||
       pick(node.data?.detail) ||
       pick(node.data?.api_response) ||
-      (typeof node.data?.error === "string" ? pick(node.data.error) : pick(node.data?.error?.message))
+      pickError(node.data?.error)
     );
   };
   if (Array.isArray(data)) {

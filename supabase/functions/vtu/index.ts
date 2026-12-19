@@ -54,6 +54,7 @@ import {
   classifyProviderResponse,
   bigiErrorMessage,
   minAirtimeForProvider,
+  airtimeMinimumsForProvider,
 } from "../_shared/helpers.ts";
 import { bigiClient, DEFAULT_PIN } from "../_shared/providers/bigisub.ts";
 import * as alrahuz from "../_shared/providers/alrahuz.ts";
@@ -601,12 +602,13 @@ async function orderStatus(req: Request) {
 async function airtimeConfig() {
   try {
     const provider = await getActiveProvider("airtime");
-    const minAmount = minAirtimeForProvider(provider);
+    const minByNetwork = airtimeMinimumsForProvider(provider);
     return json({
       success: true,
       provider,
       provider_label: provider === "alrahuz" ? "Alrahuzdata" : "Bigisub",
-      min_amount: minAmount,
+      min_amount: minAirtimeForProvider(provider),
+      min_by_network: minByNetwork,
       currency: "NGN",
     });
   } catch (err: any) {
@@ -753,11 +755,12 @@ async function purchaseAirtime(req: Request, body: any) {
     if (!phone) return json({ success: false, message: "Enter a valid 11-digit Nigerian phone number" }, 400);
 
     const provider = await getActiveProvider("airtime");
-    const minAirtime = minAirtimeForProvider(provider);
+    const networkKey = canonicalNetworkName(body.network)?.toLowerCase() || "";
+    const minAirtime = minAirtimeForProvider(provider, networkKey);
     if (price < minAirtime) {
       return json({
         success: false,
-        message: `Minimum airtime for ${provider === "alrahuz" ? "Alrahuzdata" : "Bigisub"} is ₦${minAirtime}.`,
+        message: `Minimum airtime for ${canonicalNetworkName(body.network) || "this network"} on ${provider === "alrahuz" ? "Alrahuzdata" : "Bigisub"} is ₦${minAirtime}.`,
       }, 400);
     }
     const clientRequestId = clientRequestIdFrom(body);
