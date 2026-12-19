@@ -106,10 +106,20 @@ async function apiAuth(): Promise<ApiAuth> {
  */
 async function apiRequest(path: string, opts: RequestJsonOptions): Promise<JsonResponse> {
   const auth = await apiAuth();
+  const baseHeaders: Record<string, string> = { ...(opts.headers || {}) };
+  // Alrahuz rejects POSTs without an explicit JSON Content-Type with HTTP 415
+  // ("Unsupported media type text/plain;charset=UTF-8"). fetch sends a
+  // stringified body as text/plain unless the header is set here.
+  if (
+    opts.body !== undefined &&
+    !Object.keys(baseHeaders).some((k) => k.toLowerCase() === "content-type")
+  ) {
+    baseHeaders["Content-Type"] = "application/json";
+  }
   const call = (header: string) =>
     requestJson(ALRAHUZ_BASE + path, {
       ...opts,
-      headers: { ...(opts.headers || {}), Authorization: header },
+      headers: { ...baseHeaders, Authorization: header },
     });
 
   try {
