@@ -21,6 +21,7 @@ import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
 import { handleCors, json } from "../_shared/cors.ts";
 import { getSupabase } from "../_shared/supabase.ts";
 import { reconcilePending, refundPendingTx } from "../_shared/reconcile.ts";
+import { verifyPaymentWithSquad, claimAndCreditPayment, squadMethodLabel } from "../_shared/squad.ts";
 
 serve(async (req: Request) => {
   const cors = handleCors(req);
@@ -56,6 +57,20 @@ serve(async (req: Request) => {
     manualReview: 0,
     errors: [] as string[],
   };
+  // Pending Squad wallet funding: verify against Squad, credit ONLY on a
+  // confirmed successful charge, close only on a definitive failed status, and
+  // leave unknown/not-found checkouts pending for the admin to close manually.
+  const paymentResults = {
+    scanned: 0,
+    credited: 0,
+    failed: 0,
+    stillPending: 0,
+    skipped: 0,
+    errors: [] as string[],
+  };
+  const PAYMENT_BATCH_LIMIT = 5;
+  const PAYMENT_GRACE_MS = 2 * 60 * 1000;
+  const PAYMENT_RECHECK_MS = 10 * 60 * 1000;
 
   try {
     const since = new Date(Date.now() - LOOKBACK_MS).toISOString();
@@ -68,12 +83,9 @@ serve(async (req: Request) => {
       .limit(BATCH_LIMIT);
 
     if (error) throw error;
-    if (!pending || pending.length === 0) {
-      return json({ ok: true, results, ms: Date.now() - started });
-    }
-    results.scanned = pending.length;
+    results.scanned = pending?.length || 0;
 
-    for (const tx of pending) {
+    for (const tx of pending || []) {
       if (Date.now() - started > BUDGET_MS) {
         console.warn("⏱️ Reconcile hit time budget — deferring remaining pending transactions");
         results.skipped++;
@@ -121,7 +133,103 @@ serve(async (req: Request) => {
       }
     }
 
-    return json({ ok: true, results, ms: Date.now() - started });
+    // ---- Reconcile pending Squad wallet funding (missed webhook) ----
+    if (Date.now() - started <= BUDGET_MS) {
+      const cutoffGrace = new Date(Date.now() - PAYMENT_GRACE_MS).toISOString();
+      const cutoffRecheck = new Date(Date.now() - PAYMENT_RECHECK_MS).toISOString();
+      const { data: pendingPays, error: payErr } = await getSupabase()
+        .from("payments")
+        .select("*")
+        .eq("status", "pending")
+        .lte("created_at", cutoffGrace)
+        .order("created_at", { ascending: true })
+        .limit(30);
+      if (payErr) throw payErr;
+      const due = (pendingPays || [])
+        .filter((p: any) =>
+          !p.last_checked_at || Date.parse(String(p.last_checked_at)) < Date.parse(cutoffRecheck)
+        )
+        .slice(0, PAYMENT_BATCH_LIMIT);
+      paymentResults.scanned = due.length;
+
+      for (const payment of due) {
+        if (Date.now() - started > BUDGET_MS) {
+          paymentResults.skipped++;
+          continue;
+        }
+        try {
+          const checkedAt = new Date().toISOString();
+          const squad = await verifyPaymentWithSquad(payment.reference);
+          const basePatch: Record<string, unknown> = {
+            last_checked_at: checkedAt,
+            last_check_message: String(
+              squad.ok ? `Squad status: ${squad.status || "unknown"}` : squad.message || "Verification failed",
+            ).slice(0, 500),
+          };
+
+          if (!squad.ok) {
+            await getSupabase().from("payments").update({
+              ...basePatch,
+              last_check_status: squad.notFound ? "not_found" : "error",
+            }).eq("id", payment.id).eq("status", "pending");
+            paymentResults.stillPending++;
+            continue;
+          }
+
+          if (squad.successful) {
+            const description =
+              `${squadMethodLabel(payment.payment_method)} funding via Squad - Auto verified (${payment.reference})`;
+            const result = await claimAndCreditPayment(
+              payment,
+              Number(payment.amount),
+              description,
+              "auto-reconcile",
+            );
+            await getSupabase().from("payments").update({
+              ...basePatch,
+              last_check_status: "successful",
+            }).eq("id", payment.id);
+            if (result.ok) {
+              paymentResults.credited++;
+              console.log(`✅ Auto-reconcile credited wallet funding: ${payment.reference} ₦${payment.amount}`);
+            } else if (result.alreadyProcessed) {
+              paymentResults.skipped++;
+            } else {
+              paymentResults.errors.push(`${payment.reference}: ${result.error || "credit failed"}`);
+            }
+            continue;
+          }
+
+          const failedStatuses = ["failed", "reversed", "cancelled", "canceled", "timeout", "abandoned"];
+          if (failedStatuses.includes(String(squad.status || "").toLowerCase())) {
+            const { data: closed } = await getSupabase().from("payments").update({
+              ...basePatch,
+              status: "failed",
+              last_check_status: String(squad.status),
+              squad_response: {
+                closed_by: "auto-reconcile",
+                reason: `Squad reported ${squad.status}`,
+                verified_at: checkedAt,
+              },
+            }).eq("id", payment.id).eq("status", "pending").select("id").maybeSingle();
+            if (closed) paymentResults.failed++;
+            else paymentResults.skipped++;
+            console.log(`ℹ️ Auto-reconcile closed failed funding: ${payment.reference} (${squad.status})`);
+            continue;
+          }
+
+          await getSupabase().from("payments").update({
+            ...basePatch,
+            last_check_status: String(squad.status || "pending"),
+          }).eq("id", payment.id).eq("status", "pending");
+          paymentResults.stillPending++;
+        } catch (e: any) {
+          paymentResults.errors.push(`${payment.reference}: ${e.message}`);
+        }
+      }
+    }
+
+    return json({ ok: true, results, paymentResults, ms: Date.now() - started });
   } catch (e: any) {
     console.error("❌ Auto-reconcile job error:", e.message);
     return json({ ok: false, error: e.message, results, ms: Date.now() - started }, 500);

@@ -32,7 +32,16 @@ export function squadConfig(): { base: string; secret: string } {
  * Returns { ok:false, message } on network/API errors (keep pending), or
  * { ok:true, successful, status, data } on a definitive answer.
  */
-export async function verifyPaymentWithSquad(reference: string) {
+export interface SquadVerifyResult {
+  ok: boolean;
+  successful?: boolean;
+  status?: string;
+  data?: any;
+  notFound?: boolean;
+  message?: string;
+}
+
+export async function verifyPaymentWithSquad(reference: string): Promise<SquadVerifyResult> {
   const { base, secret } = squadConfig();
   if (!secret) return { ok: false, message: "Squad not configured" };
 
@@ -41,6 +50,7 @@ export async function verifyPaymentWithSquad(reference: string) {
     `/transaction/${encodeURIComponent(reference)}`,
   ];
 
+  let lastErrorMessage = "";
   for (const ep of endpoints) {
     try {
       const res = await requestJson(base + ep, {
@@ -59,14 +69,18 @@ export async function verifyPaymentWithSquad(reference: string) {
       ].includes(raw);
       return { ok: true, successful, status: raw, data };
     } catch (e: any) {
-      if (e?.response?.status === 404) continue; // try the fallback endpoint
-      return {
-        ok: false,
-        message: e?.response?.data?.message || e?.response?.data?.detail || e.message,
-      };
+      // Try the fallback endpoint on 404 OR any lookup error: one Squad
+      // endpoint may be flaky/unsupported for older references while the
+      // other still has a definitive answer. Read-only lookup, safe to retry.
+      lastErrorMessage = e?.response?.data?.message || e?.response?.data?.detail || e.message || "";
+      continue;
     }
   }
-  return { ok: false, message: "Could not verify transaction with Squad" };
+  return {
+    ok: false,
+    notFound: /not found|no record|404/i.test(lastErrorMessage),
+    message: lastErrorMessage || "Could not verify transaction with Squad",
+  };
 }
 
 /**

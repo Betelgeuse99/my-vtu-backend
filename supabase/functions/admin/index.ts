@@ -1040,7 +1040,7 @@ async function paymentsVerify(body: any, admin: any) {
       return json({ success: false, verified: false, status: "unknown", message: squad.message });
     }
     if (!squad.successful) {
-      const st = ["failed", "reversed", "cancelled", "timeout"].includes(squad.status || "") ? "failed" : "pending";
+      const st = ["failed", "reversed", "cancelled", "canceled", "timeout", "abandoned"].includes(squad.status || "") ? "failed" : "pending";
       return json({
         success: false,
         verified: false,

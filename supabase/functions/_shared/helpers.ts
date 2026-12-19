@@ -289,12 +289,19 @@ export async function ensureWallet(userId: string) {
     .maybeSingle();
   if (error) throw error;
   if (data) return data;
-  const { data: created, error: insertError } = await supabase
+  // Self-heal a missing wallet without a select-then-insert race: concurrent
+  // first purchases from the same new user must not fail on a duplicate insert.
+  const { error: upsertError } = await supabase
     .from("wallets")
-    .insert({ user_id: userId, balance: 0 })
+    .upsert({ user_id: userId, balance: 0 }, { onConflict: "user_id", ignoreDuplicates: true });
+  if (upsertError) throw upsertError;
+  const { data: created, error: readError } = await supabase
+    .from("wallets")
     .select("balance")
-    .single();
-  if (insertError) throw insertError;
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (readError) throw readError;
+  if (!created) throw new Error("Could not create wallet");
   return created;
 }
 

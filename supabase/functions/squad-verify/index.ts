@@ -83,7 +83,7 @@ serve(async (req: Request) => {
 
     if (!squad.successful) {
       // Squad says not yet successful (pending / failed / reversed / not found).
-      const status = ["failed", "reversed", "cancelled", "timeout"].includes(squad.status) ? "failed" : "pending";
+      const status = ["failed", "reversed", "cancelled", "canceled", "timeout", "abandoned"].includes(String(squad.status || "")) ? "failed" : "pending";
       return json({ success: false, verified: false, status, message: `Payment not confirmed (${squad.status || "pending"})` });
     }
 
