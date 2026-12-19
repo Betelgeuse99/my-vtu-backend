@@ -83,6 +83,14 @@ export async function getActiveProvider(service: string): Promise<"bigisub" | "a
   return data?.provider === "alrahuz" ? "alrahuz" : "bigisub";
 }
 
+/**
+ * Minimum airtime amount (NGN) accepted by the active provider.
+ * Alrahuz enforces ₦100; Bigisub accepts from ₦25.
+ */
+export function minAirtimeForProvider(provider: string): number {
+  return provider === "alrahuz" ? 100 : 25;
+}
+
 export function effectiveRetailPrice(planRow: any, provider: string): number {
   if (provider === "alrahuz") {
     const override = Number(planRow.alrahuz_retail_price);

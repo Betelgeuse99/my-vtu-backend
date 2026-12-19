@@ -896,6 +896,23 @@ app.post("/api/v2/webhooks/squad", async (req, res) => {
 // -------------------------------------------------------------
 // 4. BIGISUB VTU & UTILITIES ENGINE
 // -------------------------------------------------------------
+// Minimum airtime amount depends on the active provider (Alrahuz ₦100, Bigisub ₦25).
+app.get("/api/v2/vtu/airtime/config", async (_req, res) => {
+  try {
+    const provider = await getActiveProvider("airtime");
+    const minAmount = provider === "alrahuz" ? 100 : 25;
+    res.json({
+      success: true,
+      provider,
+      provider_label: provider === "alrahuz" ? "Alrahuzdata" : "Bigisub",
+      min_amount: minAmount,
+      currency: "NGN",
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message || "Could not load airtime limits" });
+  }
+});
+
 app.post("/api/v2/vtu/airtime/purchase", async (req, res) => {
   try {
     const { network, phone_number, amount } = req.body;
@@ -909,6 +926,16 @@ app.post("/api/v2/vtu/airtime/purchase", async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid amount" });
     }
 
+    // Route to the ACTIVE provider for airtime (provider_routing) — same as
+    // the data route. Never silently buy from Bigisub when Alrahuz is toggled.
+    const provider = await getActiveProvider("airtime");
+    const minAirtime = provider === "alrahuz" ? 100 : 25;
+    if (price < minAirtime) {
+      return res.status(400).json({
+        success: false,
+        message: `Minimum airtime for ${provider === "alrahuz" ? "Alrahuzdata" : "Bigisub"} is ₦${minAirtime}.`,
+      });
+    }
 
     const shortfall = await walletShortfallMessage(userId, price);
     if (shortfall) {
@@ -925,10 +952,6 @@ app.post("/api/v2/vtu/airtime/purchase", async (req, res) => {
     // try-block consts) can refund the exact amount if the provider rejects it.
     req._debit = { userId: userId, price: price };
     const txRef = newTxRef("AIR");
-
-    // Route to the ACTIVE provider for airtime (provider_routing) — same as
-    // the data route. Never silently buy from Bigisub when Alrahuz is toggled.
-    const provider = await getActiveProvider("airtime");
 
     let response;
     if (provider === "alrahuz") {

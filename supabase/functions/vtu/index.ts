@@ -53,6 +53,7 @@ import {
   creditWallet,
   classifyProviderResponse,
   bigiErrorMessage,
+  minAirtimeForProvider,
 } from "../_shared/helpers.ts";
 import { bigiClient, DEFAULT_PIN } from "../_shared/providers/bigisub.ts";
 import * as alrahuz from "../_shared/providers/alrahuz.ts";
@@ -92,6 +93,7 @@ serve(async (req: Request) => {
       : {};
 
     // ---- CATALOG (no auth needed for reads) ----
+    if (method === "GET" && path === "/airtime/config") return await airtimeConfig();
     if (method === "GET" && path === "/data/plans") return await dataPlans(req);
     if (method === "GET" && path === "/cable/plans") return await cablePlans(req);
     if (method === "GET" && path === "/recharge-pin/plans") return await rechargePinPlans(req);
@@ -596,6 +598,23 @@ async function orderStatus(req: Request) {
 // CATALOG
 // ---------------------------------------------------------------------------
 
+async function airtimeConfig() {
+  try {
+    const provider = await getActiveProvider("airtime");
+    const minAmount = minAirtimeForProvider(provider);
+    return json({
+      success: true,
+      provider,
+      provider_label: provider === "alrahuz" ? "Alrahuzdata" : "Bigisub",
+      min_amount: minAmount,
+      currency: "NGN",
+    });
+  } catch (err: any) {
+    console.error("❌ Airtime config fetch error:", err?.message || err);
+    return json({ success: false, message: err?.message || "Could not load airtime limits" }, 500);
+  }
+}
+
 async function dataPlans(req: Request) {
   try {
     const appNetId = Number(queryParams(req).get("network")) || 1;
@@ -734,6 +753,13 @@ async function purchaseAirtime(req: Request, body: any) {
     if (!phone) return json({ success: false, message: "Enter a valid 11-digit Nigerian phone number" }, 400);
 
     const provider = await getActiveProvider("airtime");
+    const minAirtime = minAirtimeForProvider(provider);
+    if (price < minAirtime) {
+      return json({
+        success: false,
+        message: `Minimum airtime for ${provider === "alrahuz" ? "Alrahuzdata" : "Bigisub"} is ₦${minAirtime}.`,
+      }, 400);
+    }
     const clientRequestId = clientRequestIdFrom(body);
     const txRef = orderRefFor("AIR", clientRequestId);
 
